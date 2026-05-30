@@ -184,6 +184,7 @@ struct client *find_wtp(const struct sockaddr *);
 
 void attach_station_to_wtp(struct client *, struct station *);
 void detach_station_from_wtp(struct station *);
+int station_table_insert(struct client *, struct station *);
 
 struct client *add_wtp(const struct sockaddr *, unsigned int mtu);
 
