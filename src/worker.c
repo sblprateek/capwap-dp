@@ -419,6 +419,70 @@ unsigned long hash_sockaddr(const struct sockaddr *addr)
 	return jhash(addr, sizeof(addr), 0);
 }
 
+/*
+ * Station-table mutations (cds_lfht_add + attach_station_to_wtp) must be
+ * mutually exclusive: the lock-free hash allows concurrent readers, but the
+ * per-WTP station hlist add and the refcounting are not safe against
+ * concurrent writers. Worker threads (learn_station below) and the control
+ * thread (erl_attach_station) both insert, so serialise them here.
+ */
+static pthread_mutex_t station_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+/*
+ * Insert an already-initialised station into the table and attach it to 'wtp'.
+ * Caller must hold rcu_read_lock(). Returns 0 on success, -1 if a station with
+ * the same MAC already exists (caller still owns 'sta' and should free it).
+ */
+int station_table_insert(struct client *wtp, struct station *sta)
+{
+	unsigned long hash = jhash(sta->ether, ETH_ALEN, 0x12345678);
+	int ret = 0;
+
+	pthread_mutex_lock(&station_mtx);
+	if (find_station(sta->ether) != NULL) {
+		ret = -1;
+	} else {
+		cds_lfht_add(ht_stations, hash, &sta->station_hash);
+		attach_station_to_wtp(wtp, sta);
+	}
+	pthread_mutex_unlock(&station_mtx);
+	return ret;
+}
+
+/*
+ * Learn-on-miss: register an unknown source station against the WTP its
+ * traffic arrived on, so a Local-MAC WTP that does not emit CAPWAP
+ * station-config (e.g. freeWTP + wtp-dp) can still pass client data. The
+ * station inherits the frame's radio id; bssid is left unset (the radio-MAC
+ * guard in forward_capwap is skipped when no Radio MAC is carried).
+ * Caller must hold rcu_read_lock(). Returns the station, or NULL on failure.
+ */
+static struct station *learn_station(struct client *wtp, const uint8_t *ether, unsigned int rid)
+{
+	struct station *sta;
+
+	sta = calloc(1, sizeof(struct station));
+	if (!sta)
+		return NULL;
+
+	urcu_ref_init(&sta->ref);
+	cds_lfht_node_init(&sta->station_hash);
+	memcpy(sta->ether, ether, ETH_ALEN);
+	sta->vlan = 0;
+	sta->rid = rid;
+	memset(sta->bssid, 0, ETH_ALEN);
+
+	if (station_table_insert(wtp, sta) != 0) {
+		/* Raced with another insert; use the existing entry. */
+		free(sta);
+		return find_station(ether);
+	}
+
+	log(LOG_INFO, "learned station " PRIsMAC " on WTP (rid %u)",
+	    ARGsMAC(ether), rid);
+	return sta;
+}
+
 static void forward_capwap(struct worker *w, struct client *wtp, const struct sockaddr *addr,
 			   unsigned int rid, const unsigned char *radio_mac, unsigned int radio_mac_len,
 			   struct ether_header *ether, unsigned char *data, unsigned int len)
@@ -429,11 +493,27 @@ static void forward_capwap(struct worker *w, struct client *wtp, const struct so
 	rcu_read_lock();
 
 	debug("fwd CW ether: " PRIsMAC, ARGsMAC(ether->ether_shost));
-	if ((sta = find_station(ether->ether_shost)) != NULL) {
-		struct iovec iov[3];
-		uint16_t vlan_tag[2];
-		int i, n;
 
+	sta = find_station(ether->ether_shost);
+	if (sta == NULL) {
+		/* Ignore frames whose source is the radio MAC itself. */
+		if (radio_mac_len == sizeof(ether->ether_shost) &&
+		    memcmp(radio_mac, ether->ether_shost, radio_mac_len) == 0) {
+			debug("got CAPWAP DP from RADIO MAC ("PRIsMAC"), ignoring", ARGsMAC(ether->ether_shost));
+			goto out_unlock;
+		}
+
+		/* Learn-on-miss so a Local-MAC WTP that does not send CAPWAP
+		 * station-config can still deliver client traffic. */
+		sta = learn_station(wtp, ether->ether_shost, rid);
+		if (sta == NULL) {
+			uatomic_inc(&w->err_invalid_station);
+			uatomic_inc(&wtp->err_invalid_station);
+			debug("got CAPWAP DP from unknown station " PRIsMAC, ARGsMAC(ether->ether_shost));
+			goto out_unlock;
+		}
+	} else {
+		/* Known station: keep the original anti-spoofing guards. */
 		debug("found STA %p, STA-WTP %p, WTP %p", sta, sta->wtp, wtp);
 
 		if (radio_mac_len == sizeof(sta->bssid) &&
@@ -449,8 +529,14 @@ static void forward_capwap(struct worker *w, struct client *wtp, const struct so
 			      "(got: %d, expected: %d, ignoring", rid, sta->rid);
 			goto out_unlock;
 		}
+	}
 
-		/* queue packet to TAP */
+	/* queue packet to TAP */
+	{
+		struct iovec iov[3];
+		uint16_t vlan_tag[2];
+		int i, n;
+
 		uatomic_inc(&sta->rcvd_pkts);
 		uatomic_add(&sta->rcvd_bytes, len + ETH_ALEN * 2);
 
@@ -481,14 +567,6 @@ static void forward_capwap(struct worker *w, struct client *wtp, const struct so
 			debug("writev: %m");
 		}
 		debug("fwd CW writev: %d", r);
-	}
-	else if (radio_mac_len == sizeof(ether->ether_shost) &&
-		 memcmp(radio_mac, ether->ether_shost, radio_mac_len) == 0) {
-		debug("got CAPWAP DP from RADIO MAC ("PRIsMAC"), ignoring", ARGsMAC(ether->ether_shost));
-	} else {
-		uatomic_inc(&w->err_invalid_station);
-		uatomic_inc(&wtp->err_invalid_station);
-		debug("got CAPWAP DP from unknown station " PRIsMAC, ARGsMAC(ether->ether_shost));
 	}
 
 out_unlock:
@@ -1702,6 +1780,13 @@ static void *worker_thread(void *arg)
 int start_worker(size_t count)
 {
 	char tap_dev[IFNAMSIZ] = "\0";
+
+	/* Use the configured name (default "capwap0") so all workers share
+	 * one multi-queue TAP device. */
+	if (capwap_tap_name)
+		strncpy(tap_dev, capwap_tap_name, IFNAMSIZ - 1);
+	else
+		strncpy(tap_dev, "capwap0", IFNAMSIZ - 1);
 
 	if (!(workers = calloc(count, sizeof(struct worker))))
 		return 0;

@@ -1,0 +1,79 @@
+diff --git a/src/capwap-dp.c b/src/capwap-dp.c
+index 285c5d3..a8c1e22 100644
+--- a/src/capwap-dp.c
++++ b/src/capwap-dp.c
+@@ -1344,6 +1344,7 @@ static void usage(void)
+ //               "  -i, --bind=BIND                   bind CAPWAP to IP\n"
+ 	       "  -n, --netns=NAMESPACE             open CAPWAP socket in namespace\n"
+ 	       "  -f, --forward-netns=NAMESPACE     create TAP interface in namespace\n"
++	       "  --tap-name=NAME                   TAP interface name (default: capwap0)\n"
+ 	       "  --honor-df                        send ICMP notice based on IP DF bit\n"
+ 	       "\n");
+ 
+@@ -1355,6 +1356,7 @@ int v6only = 0;
+ int capwap_port = 5247;
+ const char *capwap_ns = NULL;
+ const char *fwd_ns = NULL;
++const char *capwap_tap_name = NULL;
+ int honor_df = 0;
+ 
+ int unknown_wtp_limit_interval = 1000;
+@@ -1390,7 +1392,8 @@ int main(int argc, char *argv[])
+ 		static struct option long_options[] = {
+ 			{"sname",         1, 0, 1024},
+ 			{"name",          1, 0, 1025},
+-			{"honor-df",      1, 0, 1026},
++			{"honor-df",      0, 0, 1026},
++			{"tap-name",      1, 0, 1027},
+ 			{"v4only",        0, 0, '4'},
+ 			{"v6only",        0, 0, '6'},
+ 			{"forward-netns", 1, 0, 'f'},
+@@ -1432,6 +1435,10 @@ int main(int argc, char *argv[])
+ 			honor_df = 1;
+ 			break;
+ 
++		case 1027:
++			capwap_tap_name = strdup(optarg);
++			break;
++
+ 		case '4':
+ 			if (v6only) {
+ 				fprintf(stderr, "v4only and v6only can not be used together\n");
+@@ -1503,6 +1510,7 @@ int main(int argc, char *argv[])
+ 		config_lookup_int(&cfg, "capwap.listen.port", &capwap_port);
+ 		config_lookup_string(&cfg, "capwap.listen.namespace", &capwap_ns);
+ 		config_lookup_string(&cfg, "capwap.forward.namespace", &fwd_ns);
++		config_lookup_string(&cfg, "capwap.forward.tap-name", &capwap_tap_name);
+ 		config_lookup_bool(&cfg, "capwap.forward.honor-df-bit", &honor_df);
+ 
+ 		config_lookup_int(&cfg, "capwap.ratelimit.unknown-wtp.interval", &unknown_wtp_limit_interval);
+diff --git a/src/capwap-dp.h b/src/capwap-dp.h
+index 3fee629..1eb7dbc 100644
+--- a/src/capwap-dp.h
++++ b/src/capwap-dp.h
+@@ -30,6 +30,7 @@ extern int v6only;
+ extern int capwap_port;
+ extern const char *capwap_ns;
+ extern const char *fwd_ns;
++extern const char *capwap_tap_name;
+ extern int honor_df;
+ 
+ extern int unknown_wtp_limit_interval;
+diff --git a/src/worker.c b/src/worker.c
+index 0ae2408..ad20795 100644
+--- a/src/worker.c
++++ b/src/worker.c
+@@ -1781,6 +1781,13 @@ int start_worker(size_t count)
+ {
+ 	char tap_dev[IFNAMSIZ] = "\0";
+ 
++	/* Use the configured name (default "capwap0") so all workers share
++	 * one multi-queue TAP device. */
++	if (capwap_tap_name)
++		strncpy(tap_dev, capwap_tap_name, IFNAMSIZ - 1);
++	else
++		strncpy(tap_dev, "capwap0", IFNAMSIZ - 1);
++
+ 	if (!(workers = calloc(count, sizeof(struct worker))))
+ 		return 0;
+ 

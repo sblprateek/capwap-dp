@@ -730,8 +730,6 @@ static void erl_attach_station(int arity, ei_x_buff *x_in, ei_x_buff *x_out)
 	unsigned long rid;
 	uint8_t bssid[ETH_ALEN];
 
-	unsigned long hash;
-
 	if (arity != 6) {
 		ei_x_encode_atom(x_out, "badarg");
 		return;
@@ -758,8 +756,6 @@ static void erl_attach_station(int arity, ei_x_buff *x_in, ei_x_buff *x_out)
 		goto out_unlock;
 	}
 
-	hash = jhash(ether, ETH_ALEN, 0x12345678);
-
 	sta = calloc(1, sizeof(struct station));
 	if (!sta) {
 		ei_x_encode_atom(x_out, "enomem");
@@ -773,14 +769,12 @@ static void erl_attach_station(int arity, ei_x_buff *x_in, ei_x_buff *x_out)
 	sta->rid = rid;
 	memcpy(&sta->bssid, &bssid, sizeof(bssid));
 
-	/*
-	 * Mutating operations need mutal exclusion from each other,
-	 * only concurrent reads are allowed.
-	 * This is currently guaranteed since only the
-	 * control thread is permitted to call this.
-	 */
-	cds_lfht_add(ht_stations, hash, &sta->station_hash);
-	attach_station_to_wtp(clnt, sta);
+	/* station_table_insert() serialises against worker-thread learn-on-miss. */
+	if (station_table_insert(clnt, sta) != 0) {
+		free(sta);
+		ei_x_encode_atom(x_out, "duplicate");
+		goto out_unlock;
+	}
 
 	ei_x_encode_atom(x_out, "ok");
 
@@ -1350,6 +1344,7 @@ static void usage(void)
 //               "  -i, --bind=BIND                   bind CAPWAP to IP\n"
 	       "  -n, --netns=NAMESPACE             open CAPWAP socket in namespace\n"
 	       "  -f, --forward-netns=NAMESPACE     create TAP interface in namespace\n"
+	       "  --tap-name=NAME                   TAP interface name (default: capwap0)\n"
 	       "  --honor-df                        send ICMP notice based on IP DF bit\n"
 	       "\n");
 
@@ -1361,6 +1356,7 @@ int v6only = 0;
 int capwap_port = 5247;
 const char *capwap_ns = NULL;
 const char *fwd_ns = NULL;
+const char *capwap_tap_name = NULL;
 int honor_df = 0;
 
 int unknown_wtp_limit_interval = 1000;
@@ -1396,7 +1392,8 @@ int main(int argc, char *argv[])
 		static struct option long_options[] = {
 			{"sname",         1, 0, 1024},
 			{"name",          1, 0, 1025},
-			{"honor-df",      1, 0, 1026},
+			{"honor-df",      0, 0, 1026},
+			{"tap-name",      1, 0, 1027},
 			{"v4only",        0, 0, '4'},
 			{"v6only",        0, 0, '6'},
 			{"forward-netns", 1, 0, 'f'},
@@ -1436,6 +1433,10 @@ int main(int argc, char *argv[])
 
 		case 1026:
 			honor_df = 1;
+			break;
+
+		case 1027:
+			capwap_tap_name = strdup(optarg);
 			break;
 
 		case '4':
@@ -1509,6 +1510,7 @@ int main(int argc, char *argv[])
 		config_lookup_int(&cfg, "capwap.listen.port", &capwap_port);
 		config_lookup_string(&cfg, "capwap.listen.namespace", &capwap_ns);
 		config_lookup_string(&cfg, "capwap.forward.namespace", &fwd_ns);
+		config_lookup_string(&cfg, "capwap.forward.tap-name", &capwap_tap_name);
 		config_lookup_bool(&cfg, "capwap.forward.honor-df-bit", &honor_df);
 
 		config_lookup_int(&cfg, "capwap.ratelimit.unknown-wtp.interval", &unknown_wtp_limit_interval);
