@@ -409,8 +409,21 @@ static void erl_send_to(int arity, ei_x_buff *x_in, ei_x_buff *x_out)
 			uatomic_inc(&clnt->send_fragments);
 		}
 
-		r = sendto(workers[send_worker].capwap_fd, bin, bin_len, 0,
-			   (struct sockaddr *)&clnt->addr, sizeof(clnt->addr));
+		if (capwap_dtls_active(&clnt->dtls)) {
+			/* control-plane origin (e.g. data keepalive echo): wrap in
+			 * a DTLS record so the WTP can authenticate it. */
+			static __thread unsigned char rec[2048 + CW_DTLS_OVERHEAD];
+			int rl = capwap_dtls_encrypt(&clnt->dtls,
+						     (const uint8_t *)bin, bin_len,
+						     rec, sizeof(rec));
+			if (rl < 0)
+				r = -1;
+			else
+				r = sendto(workers[send_worker].capwap_fd, rec, rl, 0,
+					   (struct sockaddr *)&clnt->addr, sizeof(clnt->addr));
+		} else
+			r = sendto(workers[send_worker].capwap_fd, bin, bin_len, 0,
+				   (struct sockaddr *)&clnt->addr, sizeof(clnt->addr));
 		debug("erl_send_to: %zd", r);
 
 		send_worker = (send_worker + 1) % num_workers;
@@ -884,8 +897,72 @@ static void erl_get_stats(int arity, ei_x_buff *x_in, ei_x_buff *x_out)
 	ei_x_encode_empty_list(x_out);
 }
 
+/* dtls_set_keys(WTPAddr, KeyMat43) -> ok | not_found | badarg
+ * Install the data-channel DTLS key material (from the control-plane handshake)
+ * for one WTP. KeyMat is the packed 43-byte AES-128-GCM blob (see dtls.h). */
+static void erl_dtls_set_keys(int arity, ei_x_buff *x_in, ei_x_buff *x_out)
+{
+	struct client *clnt;
+	struct sockaddr_storage addr;
+	const char *bin;
+	long bin_len;
+
+	if (arity != 3) {
+		ei_x_encode_atom(x_out, "badarg");
+		return;
+	}
+	if (ei_decode_sockaddr(x_in->buff, &x_in->index, &addr) != 0 ||
+	    ei_decode_binary(x_in->buff, &x_in->index, NULL, &bin_len) != 0) {
+		ei_x_encode_atom(x_out, "badarg");
+		return;
+	}
+	bin = x_in->buff + x_in->index - bin_len;
+
+	rcu_read_lock();
+	if ((clnt = find_wtp((struct sockaddr *)&addr)) != NULL) {
+		if (capwap_dtls_set_keys(&clnt->dtls, (const uint8_t *)bin, bin_len) == 0)
+			ei_x_encode_atom(x_out, "ok");
+		else
+			ei_x_encode_atom(x_out, "badarg");
+	} else
+		ei_x_encode_atom(x_out, "not_found");
+	rcu_read_unlock();
+}
+
+/* dtls_clear(WTPAddr) -> ok | not_found | badarg  (revert to clear-text) */
+static void erl_dtls_clear(int arity, ei_x_buff *x_in, ei_x_buff *x_out)
+{
+	struct client *clnt;
+	struct sockaddr_storage addr;
+
+	if (arity != 2) {
+		ei_x_encode_atom(x_out, "badarg");
+		return;
+	}
+	if (ei_decode_sockaddr(x_in->buff, &x_in->index, &addr) != 0) {
+		ei_x_encode_atom(x_out, "badarg");
+		return;
+	}
+
+	rcu_read_lock();
+	if ((clnt = find_wtp((struct sockaddr *)&addr)) != NULL) {
+		capwap_dtls_clear(&clnt->dtls);
+		ei_x_encode_atom(x_out, "ok");
+	} else
+		ei_x_encode_atom(x_out, "not_found");
+	rcu_read_unlock();
+}
+
 static void handle_gen_call_capwap(struct controller *cnt, const char *fn, int arity, ei_x_buff *x_in, ei_x_buff *x_out)
 {
+	if (strncmp(fn, "dtls_set_keys", 13) == 0) {
+		erl_dtls_set_keys(arity, x_in, x_out);
+		return;
+	}
+	if (strncmp(fn, "dtls_clear", 10) == 0) {
+		erl_dtls_clear(arity, x_in, x_out);
+		return;
+	}
 	if (strncmp(fn, "sendto", 6) == 0) {
 		erl_send_to(arity, x_in, x_out);
 	}

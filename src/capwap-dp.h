@@ -23,6 +23,9 @@
 #include <urcu/rcuhlist.h>      /* RCU hlist */
 #include <urcu/rculfhash.h>	/* RCU Lock-free hash table */
 
+#include "dtls.h"		/* per-WTP data-channel DTLS session */
+#include "dtls_hs.h"		/* data-channel DTLS handshake terminator */
+
 /* global setting, cmdline arguments */
 
 extern int v4only;
@@ -105,6 +108,8 @@ struct client {
 	struct cds_hlist_head stations;
 	struct cds_hlist_head wlans;
 	struct frgmt_buffer frgmt_buffer;
+
+	struct capwap_dtls dtls;	/* data-channel DTLS (clear-text if !active) */
 
 	unsigned long rcvd_pkts;
 	unsigned long send_pkts;

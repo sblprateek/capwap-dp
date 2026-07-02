@@ -1,0 +1,25 @@
+diff --git a/src/worker.c b/src/worker.c
+index c0f10cb..78329f4 100644
+--- a/src/worker.c
++++ b/src/worker.c
+@@ -596,6 +596,20 @@ static void forward_capwap(struct worker *w, struct client *wtp, const struct so
+ 		}
+ 	}
+ 
++	/* Learn the station VLAN from an AP-inserted 802.1Q tag on the uplink frame.
++	 * The WTP tags client traffic per-SSID (Travelping element 21 v2, VlanId);
++	 * we adopt that tag as sta->vlan and strip it here, so the existing egress
++	 * re-tags toward the trunk TAP and the downlink demux (ieee8023_to_sta,
++	 * keyed on sta->vlan) matches. Untagged frames leave sta->vlan as-is (0). */
++	if (len >= 4 && data[0] == 0x81 && data[1] == 0x00) {
++		uint16_t v = (((data[2] << 8) | data[3]) & 0x0fff);
++
++		if (v != 0)
++			sta->vlan = v;
++		data += 4;
++		len -= 4;
++	}
++
+ 	/* queue packet to TAP */
+ 	{
+ 		struct iovec iov[3];

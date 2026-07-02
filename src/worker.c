@@ -73,6 +73,52 @@
 int num_workers;
 struct worker *workers;
 
+/*
+ * Deterministic AES-128-GCM test key material, shared by the per-WTP test knob
+ * (CAPWAP_DATA_DTLS_TEST in add_wtp) and the global bootstrap session below. It
+ * mirrors the WTP's WTP_DATA_DTLS_TEST keymat exactly (tx==rx, epoch 1) so a
+ * test WTP and this AC interoperate with no handshake. Replaced by real
+ * per-session keys once the control-plane data-DTLS handshake lands.
+ */
+static void capwap_dtls_test_keymat(uint8_t km[CW_DTLS_KEYMAT_LEN])
+{
+	int i;
+
+	memset(km, 0, CW_DTLS_KEYMAT_LEN);
+	km[1] = 0; km[2] = 1;				/* epoch 1 */
+	for (i = 0; i < CW_DTLS_KEY_LEN; i++) {
+		km[3 + i]  = (uint8_t)(0xA0 + i);	/* tx_key */
+		km[23 + i] = (uint8_t)(0xA0 + i);	/* rx_key = tx_key */
+	}
+	km[19] = 0xDE; km[20] = 0xAD; km[21] = 0xBE; km[22] = 0xEF;	/* tx_salt */
+	km[39] = 0xDE; km[40] = 0xAD; km[41] = 0xBE; km[42] = 0xEF;	/* rx_salt */
+}
+
+/* Global test session used only to decrypt datagrams from a WTP that has not
+ * been add_wtp()'d yet (the bootstrap keepalive). NULL unless the env knob is
+ * set. Single-WTP test scope; the shared replay window is acceptable there. */
+static struct capwap_dtls g_test_dtls;
+static int g_test_dtls_on;
+static pthread_once_t g_test_dtls_once = PTHREAD_ONCE_INIT;
+
+static void test_dtls_setup(void)
+{
+	uint8_t km[CW_DTLS_KEYMAT_LEN];
+
+	if (!getenv("CAPWAP_DATA_DTLS_TEST"))
+		return;
+	capwap_dtls_init(&g_test_dtls);
+	capwap_dtls_test_keymat(km);
+	if (capwap_dtls_set_keys(&g_test_dtls, km, sizeof(km)) == 0)
+		g_test_dtls_on = 1;
+}
+
+static struct capwap_dtls *worker_test_dtls(void)
+{
+	pthread_once(&g_test_dtls_once, test_dtls_setup);
+	return g_test_dtls_on ? &g_test_dtls : NULL;
+}
+
 struct cds_lfht *ht_stations;	/* Hash table */
 struct cds_lfht *ht_clients;	/* Hash table */
 
@@ -116,6 +162,7 @@ doit:
 static void rcu_free_client(struct rcu_head *head)
 {
 	struct client *clnt = caa_container_of(head, struct client, rcu_head);
+	capwap_dtls_destroy(&clnt->dtls);
 	free(clnt);
 }
 
@@ -326,6 +373,20 @@ struct client *add_wtp(const struct sockaddr *addr, unsigned int mtu)
 	memcpy(&wtp->addr, addr, sizeof(wtp->addr));
 	wtp->mtu = mtu;
 
+	capwap_dtls_init(&wtp->dtls);
+
+	/* Validation knob (until the control plane runs the data-DTLS handshake):
+	 * CAPWAP_DATA_DTLS_TEST installs the same deterministic AES-128-GCM keymat
+	 * the WTP's WTP_DATA_DTLS_TEST uses (tx==rx, epoch 1), so a test WTP and
+	 * this AC bring up an encrypted data tunnel with no handshake. */
+	if (getenv("CAPWAP_DATA_DTLS_TEST")) {
+		uint8_t km[CW_DTLS_KEYMAT_LEN];
+
+		capwap_dtls_test_keymat(km);
+		if (capwap_dtls_set_keys(&wtp->dtls, km, sizeof(km)) == 0)
+			log(LOG_INFO, "CAPWAP_DATA_DTLS_TEST: installed test DTLS keymat (epoch 1)");
+	}
+
 	/*
 	 * cds_lfht_add() needs to be called from RCU read-side
 	 * critical section.
@@ -341,6 +402,10 @@ struct client *add_wtp(const struct sockaddr *addr, unsigned int mtu)
 	cds_lfht_add(ht_clients, hash, &wtp->node);
 
 	rcu_read_unlock();
+
+	/* If this WTP completed a data-DTLS handshake before being added, move the
+	 * derived keys into the new client now (real handshake path). */
+	capwap_dtls_hs_claim(addr, wtp);
 
 	return wtp;
 }
@@ -892,6 +957,55 @@ static void capwap_recv(struct worker *w, struct msghdr *msg, unsigned char *buf
 	uatomic_inc(&w->rcvd_pkts);
 	uatomic_add(&w->rcvd_bytes, len);
 
+	/* Data-channel DTLS: when a session is installed for this WTP, every
+	 * incoming data datagram (keepalives included) is a DTLS record. Decrypt
+	 * in place before any CAPWAP header parsing; drop on auth/replay failure.
+	 * Decryption happens per UDP datagram, i.e. before CAPWAP reassembly, to
+	 * match the WTP which DTLS-protects each (possibly fragmented) packet. */
+	{
+		static __thread unsigned char dtls_plain[2048];
+		struct capwap_dtls *d = NULL;
+		int pl;
+
+		/* DTLS handshake records (ChangeCipherSpec/Alert/Handshake = 20/21/22)
+		 * are terminated here: feed the per-WTP OpenSSL DTLS server, which
+		 * answers out the same socket and, on completion, derives the keys. */
+		if (len >= 1 && (buffer[0] == 20 || buffer[0] == 21 || buffer[0] == 22)) {
+			capwap_dtls_hs_feed(w->capwap_fd, addr, msg->msg_namelen,
+					    buffer, len);
+			goto out_unlock;
+		}
+
+		if (wtp && capwap_dtls_active(&wtp->dtls)) {
+			d = &wtp->dtls;
+		} else if (!wtp && len >= CW_DTLS_OVERHEAD && buffer[0] == 0x17) {
+			/* App-data from a WTP whose handshake completed but which ergw
+			 * has not add_wtp'd yet (the bootstrap keepalive): decrypt with
+			 * the pending handshake's keys so add_wtp can fire. Falls back to
+			 * the global test session (CAPWAP_DATA_DTLS_TEST). */
+			pl = capwap_dtls_hs_bootstrap_decrypt(addr, buffer, len,
+							      dtls_plain, sizeof(dtls_plain));
+			if (pl > 0) {
+				memcpy(buffer, dtls_plain, pl);
+				len = pl;
+			} else {
+				d = worker_test_dtls();
+			}
+		}
+
+		if (d) {
+			pl = capwap_dtls_decrypt(d, buffer, len,
+						 dtls_plain, sizeof(dtls_plain));
+			if (pl < 0) {
+				debug("DTLS decrypt failed (len %u)", len);
+				uatomic_inc(&w->err_too_short);
+				goto out_unlock;
+			}
+			memcpy(buffer, dtls_plain, pl);
+			len = pl;
+		}
+	}
+
 	if (len < CAPWAP_HEADER_LEN) {
 		debug("capwap packet shorter than header");
 		uatomic_inc(&w->err_hdr_length_invalid);
@@ -1309,6 +1423,37 @@ static int send_icmp_pkt_to_big(struct worker *w, unsigned int mtu, const unsign
 	return 1;
 }
 
+/*
+ * Send one CAPWAP datagram to the WTP. With data-channel DTLS active, the iov
+ * (CAPWAP header + optional WSI + payload fragment) is linearized, wrapped in a
+ * DTLS 1.2 record and sent; otherwise the original scatter sendmsg is used.
+ */
+static ssize_t capwap_tx(struct worker *w, struct client *wtp, struct msghdr *mh)
+{
+	static __thread unsigned char pt[2048];
+	static __thread unsigned char rec[2048 + CW_DTLS_OVERHEAD];
+	unsigned int pl = 0;
+	size_t i;
+	int rl;
+
+	if (!capwap_dtls_active(&wtp->dtls))
+		return sendmsg(w->capwap_fd, mh, MSG_DONTWAIT);
+
+	for (i = 0; i < mh->msg_iovlen; i++) {
+		if (pl + mh->msg_iov[i].iov_len > sizeof(pt))
+			return -1;
+		memcpy(pt + pl, mh->msg_iov[i].iov_base, mh->msg_iov[i].iov_len);
+		pl += mh->msg_iov[i].iov_len;
+	}
+
+	rl = capwap_dtls_encrypt(&wtp->dtls, pt, pl, rec, sizeof(rec));
+	if (rl < 0)
+		return -1;
+
+	return sendto(w->capwap_fd, rec, rl, MSG_DONTWAIT,
+		      (struct sockaddr *)mh->msg_name, mh->msg_namelen);
+}
+
 static int ieee8023_to_wtp(struct worker *w, struct client *wtp, unsigned int rid,
 			   const unsigned char *wbinfo, ssize_t wbinfo_len,
 			   const unsigned char *buffer, ssize_t len)
@@ -1336,10 +1481,14 @@ static int ieee8023_to_wtp(struct worker *w, struct client *wtp, unsigned int ri
 
 	mtu = uatomic_read(&wtp->mtu);
 
-	max_len = mtu - sizeof(struct iphdr) - sizeof(struct udphdr) - hlen * 4;
+	/* DTLS records add CW_DTLS_OVERHEAD bytes on the wire; shrink the usable
+	 * payload so each (encrypted) fragment still fits the path MTU. */
+	unsigned int dtls_ovh = capwap_dtls_active(&wtp->dtls) ? CW_DTLS_OVERHEAD : 0;
+
+	max_len = mtu - sizeof(struct iphdr) - sizeof(struct udphdr) - hlen * 4 - dtls_ovh;
 
 	if (len > max_len) {
-		frag_size = ((mtu - sizeof(struct iphdr) - sizeof(struct udphdr) - hlen * 4) / 8) * 8;
+		frag_size = ((mtu - sizeof(struct iphdr) - sizeof(struct udphdr) - hlen * 4 - dtls_ovh) / 8) * 8;
 		frag_count = (len + frag_size - 1) / frag_size;
 		is_frag = 1;
 	}
@@ -1411,7 +1560,7 @@ static int ieee8023_to_wtp(struct worker *w, struct client *wtp, unsigned int ri
 		/* FIXME: shortcat write, we do want to use NON-BLOCKING send here and
 		 *        switch to write_ev should it block....
 		 */
-		if ((r = sendmsg(w->capwap_fd, &mh, MSG_DONTWAIT)) < 0)
+		if ((r = capwap_tx(w, wtp, &mh)) < 0)
 			debug("sendmsg: %m");
 
 		debug("fwd tap sendmsg: %zd", r);
